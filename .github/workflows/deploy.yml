@@ -9,30 +9,238 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: web-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-2
+  ASG_NAME: SeoulASG
+  LT_ID: lt-0a301febb9b97bf2d
+  IMAGE_NAME: chsoldesk/test-web-app
+
 jobs:
+  # ==========================================
+  # CI : Docker 이미지 Build 및 Push
+  # ==========================================
   build-and-push:
     runs-on: ubuntu-latest
 
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+
     steps:
-      # 1. GitHub 소스 코드 다운로드
       - name: Checkout source code
         uses: actions/checkout@v6
 
-      # 2. Python 코드 문법 검사
       - name: Test Python code
         run: python3 -m py_compile app.py
 
-      # 3. Docker Hub 로그인
       - name: Login to Docker Hub
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 4. Docker 이미지 빌드
-      - name: Build Docker image
-        run: docker build -t chsoldesk/test-web-app:v2 .
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
 
-      # 5. Docker Hub에 이미지 업로드
-      - name: Push Docker image
-        run: docker push chsoldesk/test-web-app:v2
+      - name: Build and Push Docker image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE_NAME }}:v2
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+  # ==========================================
+  # CD : AWS EC2 자동 배포
+  # ==========================================
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update Launch Template and ASG
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import json
+          import base64
+          import re
+          import subprocess
+          import time
+
+          asg = os.environ["ASG_NAME"]
+          lt = os.environ["LT_ID"]
+          image = os.environ["IMAGE_NAME"]
+          digest = os.environ["IMAGE_DIGEST"]
+
+          def aws(*args):
+              result = subprocess.run(
+                  ["aws", *args, "--output", "json",
+                   "--no-cli-pager"],
+                  capture_output=True,
+                  text=True
+              )
+              if result.returncode != 0:
+                  error = re.search(
+                      r"An error occurred \(([^)]+)\)",
+                      result.stderr
+                  )
+                  code = error.group(1) if error else "UnknownError"
+                  raise SystemExit(f"AWS API failed: {args[1]} - {code}")
+
+              return json.loads(result.stdout) if result.stdout.strip() else {}
+
+          # 1. 기존 ASG 확인
+          group = aws(
+              "autoscaling", "describe-auto-scaling-groups",
+              "--auto-scaling-group-names", asg
+          )["AutoScalingGroups"][0]
+
+          if group["LaunchTemplate"]["LaunchTemplateId"] != lt:
+              raise SystemExit("Launch Template ID mismatch")
+
+          if group["DesiredCapacity"] != 2:
+              raise SystemExit("Desired capacity must be 2")
+
+          if "ELB" not in group["HealthCheckType"]:
+              raise SystemExit("ELB Health Check is not enabled")
+
+          healthy = [
+              i for i in group["Instances"]
+              if i["HealthStatus"] == "Healthy"
+              and i["LifecycleState"] == "InService"
+          ]
+
+          if len(healthy) < 2:
+              raise SystemExit("Two healthy instances required")
+
+          # 2. 기존 시작 템플릿 조회
+          current = aws(
+              "ec2", "describe-launch-template-versions",
+              "--launch-template-id", lt,
+              "--versions", group["LaunchTemplate"]["Version"]
+          )["LaunchTemplateVersions"][0]
+
+          old_version = str(current["VersionNumber"])
+
+          user_data = base64.b64decode(
+              current["LaunchTemplateData"]["UserData"]
+          ).decode("utf-8")
+
+          # 3. Docker 이미지 주소만 변경
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit("Invalid image digest")
+
+          pattern = re.escape(image) + r"(?::[\w.-]+|@sha256:[0-9a-f]{64})"
+
+          updated, count = re.subn(
+              pattern,
+              image + "@" + digest,
+              user_data
+          )
+
+          if count == 0:
+              raise SystemExit("Docker image reference not found")
+
+          encoded = base64.b64encode(
+              updated.encode("utf-8")
+          ).decode("ascii")
+
+          # 4. 기존 ASG 버전을 숫자로 고정
+          if group["LaunchTemplate"]["Version"] != old_version:
+              aws(
+                  "autoscaling", "update-auto-scaling-group",
+                  "--auto-scaling-group-name", asg,
+                  "--launch-template",
+                  f"LaunchTemplateId={lt},Version={old_version}"
+              )
+
+          # 5. 신규 시작 템플릿 버전 생성
+          created = aws(
+              "ec2", "create-launch-template-version",
+              "--launch-template-id", lt,
+              "--source-version", old_version,
+              "--version-description", "GitHub Actions deployment",
+              "--launch-template-data",
+              json.dumps({"UserData": encoded})
+          )
+
+          new_version = str(
+              created["LaunchTemplateVersion"]["VersionNumber"]
+          )
+
+          print(f"Launch Template: {old_version} -> {new_version}")
+
+          # 6. ASG Instance Refresh 실행
+          refresh = aws(
+              "autoscaling", "start-instance-refresh",
+              "--auto-scaling-group-name", asg,
+              "--strategy", "Rolling",
+              "--desired-configuration", json.dumps({
+                  "LaunchTemplate": {
+                      "LaunchTemplateId": lt,
+                      "Version": new_version
+                  }
+              }),
+              "--preferences", json.dumps({
+                  "MinHealthyPercentage": 50,
+                  "MaxHealthyPercentage": 100,
+                  "InstanceWarmup": 300,
+                  "SkipMatching": False,
+                  "AutoRollback": True
+              })
+          )
+
+          refresh_id = refresh["InstanceRefreshId"]
+          print(f"Instance Refresh started: {refresh_id}")
+
+          # 7. 배포 완료 여부 확인
+          for _ in range(80):
+              status = aws(
+                  "autoscaling", "describe-instance-refreshes",
+                  "--auto-scaling-group-name", asg,
+                  "--instance-refresh-ids", refresh_id
+              )["InstanceRefreshes"][0]
+
+              state = status["Status"]
+              percent = status.get("PercentageComplete", 0)
+
+              print(f"Deployment: {state} ({percent}%)", flush=True)
+
+              if state == "Successful":
+                  print("Deployment completed successfully")
+                  break
+
+              if state in [
+                  "Failed", "Cancelled",
+                  "RollbackFailed", "RollbackSuccessful"
+              ]:
+                  raise SystemExit(f"Deployment ended: {state}")
+
+              time.sleep(30)
+
+          else:
+              raise SystemExit("Deployment monitoring timed out")
+          PY
