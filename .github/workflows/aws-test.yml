@@ -1,0 +1,38 @@
+name: AWS OIDC Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  aws-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. AWS OIDC 인증
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-2
+
+      # 2. AWS 인증 확인
+      - name: Check AWS identity
+        run: aws sts get-caller-identity
+
+      # 3. Auto Scaling Group 조회
+      - name: Check Auto Scaling Groups
+        run: |
+          aws autoscaling describe-auto-scaling-groups \
+            --query 'AutoScalingGroups[].{Name:AutoScalingGroupName,Template:LaunchTemplate,Desired:DesiredCapacity}' \
+            --output json
+
+      # 4. Launch Template 조회
+      - name: Check Launch Templates
+        run: |
+          aws ec2 describe-launch-templates \
+            --query 'LaunchTemplates[].{Name:LaunchTemplateName,ID:LaunchTemplateId,Latest:LatestVersionNumber}' \
+            --output table
